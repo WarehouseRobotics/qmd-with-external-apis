@@ -24,6 +24,8 @@ import {
   extractSnippet,
   addLineNumbers,
   DEFAULT_EMBED_MODEL,
+  DEFAULT_QUERY_MODEL,
+  DEFAULT_RERANK_MODEL,
   DEFAULT_MULTI_GET_MAX_BYTES,
   reindexCollection,
   generateEmbeddings,
@@ -64,11 +66,15 @@ import {
   type EmbedResult,
 } from "./store.js";
 import {
-  LlamaCpp,
+  createLLM,
+  resolveLLMConfig,
+  type LLM,
+  type ResolvedLLMConfig,
 } from "./llm.js";
 import {
   setConfigSource,
   loadConfig,
+  getDefaultConfigFilePath,
   addCollection as collectionsAddCollection,
   removeCollection as collectionsRemoveCollection,
   renameCollection as collectionsRenameCollection,
@@ -77,6 +83,7 @@ import {
   setGlobalContext as collectionsSetGlobalContext,
   type Collection,
   type CollectionConfig,
+  type LLMConfig,
   type NamedCollection,
   type ContextMap,
 } from "./collections.js";
@@ -101,6 +108,7 @@ export type {
   EmbedResult,
   Collection,
   CollectionConfig,
+  LLMConfig,
   NamedCollection,
   ContextMap,
 };
@@ -113,6 +121,7 @@ export { extractSnippet, addLineNumbers, DEFAULT_MULTI_GET_MAX_BYTES };
 
 // Re-export getDefaultDbPath for CLI/MCP that need the default database location
 export { getDefaultDbPath } from "./store.js";
+export { getDefaultConfigFilePath } from "./collections.js";
 
 // Re-export Maintenance class for CLI housekeeping operations
 export { Maintenance } from "./maintenance.js";
@@ -189,9 +198,10 @@ export interface ExpandQueryOptions {
 /**
  * Options for creating a QMD store.
  *
- * Provide `dbPath` and optionally `configPath` (YAML file) or `config` (inline).
+ * Provide `dbPath` and optionally `configPath` (YAML file), `config` (inline),
+ * and/or `llm` (explicit provider override).
  * If neither configPath nor config is provided, the store reads from existing
- * DB state (useful for reopening a previously-configured store).
+ * DB state and still creates an external-API-first LLM backend by default.
  */
 export interface StoreOptions {
   /** Path to the SQLite database file */
@@ -200,20 +210,24 @@ export interface StoreOptions {
   configPath?: string;
   /** Inline collection config (mutually exclusive with `configPath`) */
   config?: CollectionConfig;
+  /** Explicit LLM/provider config override */
+  llm?: LLMConfig;
 }
 
 /**
  * The QMD SDK store — provides search, retrieval, collection management,
  * context management, and indexing operations.
  *
- * All methods are async. The store manages its own LlamaCpp instance
- * (lazy-loaded, auto-unloaded after inactivity) — no global singletons.
+ * All methods are async. The store manages its own configured LLM backend
+ * (external OpenAI-compatible by default, or local LlamaCpp when selected).
  */
 export interface QMDStore {
   /** The underlying internal store (for advanced use) */
   readonly internal: InternalStore;
   /** Path to the SQLite database */
   readonly dbPath: string;
+  /** Resolved LLM configuration used by this store */
+  readonly llmConfig: ResolvedLLMConfig;
 
   // ── Search ──────────────────────────────────────────────────────────
 
@@ -338,37 +352,45 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
     throw new Error("Provide either configPath or config, not both");
   }
 
-  // Create the internal store (opens DB, creates tables)
-  const internal = createStoreInternal(options.dbPath);
-  const db = internal.db;
+  const configPath = options.configPath;
+  const hasYamlConfig = !!configPath;
+  let loadedConfig: CollectionConfig | undefined;
 
-  // Track whether we have a YAML config path for write-through
-  const hasYamlConfig = !!options.configPath;
-
-  // Sync config into SQLite store_collections
-  if (options.configPath) {
+  if (configPath) {
     // YAML mode: inject config source for write-through, sync to DB
-    setConfigSource({ configPath: options.configPath });
-    const config = loadConfig();
-    syncConfigToDb(db, config);
+    setConfigSource({ configPath });
+    loadedConfig = loadConfig();
   } else if (options.config) {
     // Inline config mode: inject config source for mutations, sync to DB
     setConfigSource({ config: options.config });
-    syncConfigToDb(db, options.config);
+    loadedConfig = options.config;
   }
   // else: DB-only mode — no external config, use existing store_collections
 
-  // Create a per-store LlamaCpp instance — lazy-loads models on first use,
-  // auto-unloads after 5 min inactivity to free VRAM.
-  const llm = new LlamaCpp({
-    inactivityTimeoutMs: 5 * 60 * 1000,
-    disposeModelsOnInactivity: true,
+  const llmConfig = resolveLLMConfig(options.llm ?? loadedConfig?.llm);
+  const llm: LLM = createLLM(llmConfig);
+
+  // Create the internal store (opens DB, creates tables)
+  const internal = createStoreInternal(options.dbPath, llm, {
+    embed: llmConfig.mode === "external"
+      ? llmConfig.external.models.embed
+      : llmConfig.local.embedModel || DEFAULT_EMBED_MODEL,
+    expand: llmConfig.mode === "external"
+      ? llmConfig.external.models.expand
+      : llmConfig.local.generateModel || DEFAULT_QUERY_MODEL,
+    rerank: llmConfig.mode === "external"
+      ? llmConfig.external.models.rerank
+      : llmConfig.local.rerankModel || DEFAULT_RERANK_MODEL,
   });
-  internal.llm = llm;
+  const db = internal.db;
+  if (loadedConfig) {
+    syncConfigToDb(db, loadedConfig);
+  }
 
   const store: QMDStore = {
     internal,
     dbPath: internal.dbPath,
+    llmConfig,
 
     // Search
     search: async (opts) => {
@@ -405,7 +427,7 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
       });
     },
     searchLex: async (q, opts) => internal.searchFTS(q, opts?.limit, opts?.collection),
-    searchVector: async (q, opts) => internal.searchVec(q, DEFAULT_EMBED_MODEL, opts?.limit, opts?.collection),
+    searchVector: async (q, opts) => internal.searchVec(q, internal.models?.embed ?? DEFAULT_EMBED_MODEL, opts?.limit, opts?.collection),
     expandQuery: async (q, opts) => internal.expandQuery(q, undefined, opts?.intent),
     get: async (pathOrDocid, opts) => internal.findDocument(pathOrDocid, opts),
     getDocumentBody: async (pathOrDocid, opts) => {

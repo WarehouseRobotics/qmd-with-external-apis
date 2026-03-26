@@ -10,6 +10,9 @@
 import { describe, test, expect, beforeAll, afterAll, vi } from "vitest";
 import {
   LlamaCpp,
+  OpenAICompatibleLLM,
+  createLLM,
+  resolveLLMConfig,
   getDefaultLlamaCpp,
   disposeDefaultLlamaCpp,
   withLLMSession,
@@ -114,6 +117,94 @@ describe("LlamaCpp expand context size config", () => {
     expect(() => new LlamaCpp({ expandContextSize: 0 })).toThrow(
       "Invalid expandContextSize: 0. Must be a positive integer."
     );
+  });
+});
+
+describe("resolveLLMConfig", () => {
+  test("defaults to external mode with OpenAI-compatible defaults", () => {
+    const resolved = resolveLLMConfig();
+    expect(resolved.mode).toBe("external");
+    expect(resolved.external.baseURL).toContain("/v1");
+    expect(resolved.external.models.embed).toBeTruthy();
+    expect(resolved.external.models.expand).toBeTruthy();
+    expect(resolved.external.models.rerank).toBeTruthy();
+  });
+
+  test("createLLM returns local backend when mode=local", () => {
+    const llm = createLLM({ mode: "local" });
+    expect(llm).toBeInstanceOf(LlamaCpp);
+  });
+
+  test("createLLM returns external backend when mode=external", () => {
+    const llm = createLLM({ mode: "external", external: { baseURL: "http://127.0.0.1:1234" } });
+    expect(llm).toBeInstanceOf(OpenAICompatibleLLM);
+  });
+});
+
+describe("OpenAICompatibleLLM", () => {
+  const originalFetch = global.fetch;
+
+  afterAll(() => {
+    global.fetch = originalFetch;
+  });
+
+  test("embedBatch maps indexed embedding responses", async () => {
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({
+      model: "embed-model",
+      data: [
+        { index: 0, embedding: [0.1, 0.2] },
+        { index: 1, embedding: [0.3, 0.4] },
+      ],
+    }), { status: 200 })) as any;
+
+    const llm = new OpenAICompatibleLLM({
+      baseURL: "http://127.0.0.1:1234",
+      models: { embed: "embed-model", expand: "expand-model", rerank: "rerank-model" },
+    });
+
+    const result = await llm.embedBatch(["one", "two"]);
+    expect(result).toHaveLength(2);
+    expect(result[0]?.embedding).toEqual([0.1, 0.2]);
+    expect(result[1]?.embedding).toEqual([0.3, 0.4]);
+  });
+
+  test("expandQuery parses typed lines from chat completions", async () => {
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "lex: auth tokens\nvec: how auth tokens work\nhyde: Authentication tokens are issued after login." } }],
+    }), { status: 200 })) as any;
+
+    const llm = new OpenAICompatibleLLM({
+      baseURL: "http://127.0.0.1:1234",
+      models: { embed: "embed-model", expand: "expand-model", rerank: "rerank-model" },
+    });
+
+    const result = await llm.expandQuery("auth");
+    expect(result).toEqual([
+      { type: "lex", text: "auth tokens" },
+      { type: "vec", text: "how auth tokens work" },
+      { type: "hyde", text: "Authentication tokens are issued after login." },
+    ]);
+  });
+
+  test("rerank parses JSON scores from chat completions", async () => {
+    global.fetch = vi.fn(async () => new Response(JSON.stringify({
+      choices: [{ message: { content: JSON.stringify([{ index: 1, score: 0.9 }, { index: 0, score: 0.4 }]) } }],
+    }), { status: 200 })) as any;
+
+    const llm = new OpenAICompatibleLLM({
+      baseURL: "http://127.0.0.1:1234",
+      models: { embed: "embed-model", expand: "expand-model", rerank: "rerank-model" },
+    });
+
+    const result = await llm.rerank("query", [
+      { file: "a.md", text: "alpha" },
+      { file: "b.md", text: "beta" },
+    ]);
+
+    expect(result.results.map(item => ({ file: item.file, score: item.score }))).toEqual([
+      { file: "b.md", score: 0.9 },
+      { file: "a.md", score: 0.4 },
+    ]);
   });
 });
 

@@ -1,14 +1,34 @@
 # QMD - Query Markup Documents
 
-An on-device search engine for everything you need to remember. Index your markdown notes, meeting transcripts, documentation, and knowledge bases. Search with keywords or natural language. Ideal for your agentic flows.
+An AI memory service for everything you need to remember. Index your markdown notes, meeting transcripts, documentation, and knowledge bases. Search with keywords or natural language. Ideal for agentic flows.
 
-QMD combines BM25 full-text search, vector semantic search, and LLM re-ranking—all running locally via node-llama-cpp with GGUF models.
+QMD combines BM25 full-text search, vector semantic search, and LLM re-ranking. This fork defaults to external OpenAI-compatible APIs for embeddings, query expansion, and reranking, while still supporting the original local `node-llama-cpp` workflow as an opt-in mode.
 
 ![QMD Architecture](assets/qmd-architecture.png)
 
 You can read more about QMD's progress in the [CHANGELOG](CHANGELOG.md).
 
 ## Quick Start
+
+### Default Config
+
+QMD now uses a single YAML config file by default at `~/.qmd.yml`.
+
+Example:
+
+```yaml
+llm:
+  mode: external
+  external:
+    baseURL: http://192.168.0.25:1234/v1
+    apiKey: ""
+    models:
+      embed: text-embedding-embeddinggemma-300m-qat
+      expand: qwen3-1.7b
+      rerank: qwen3-reranker-0.6b
+
+collections: {}
+```
 
 ```sh
 # Install globally (Node or Bun)
@@ -19,6 +39,12 @@ bun install -g @tobilu/qmd
 # Or run directly
 npx @tobilu/qmd ...
 bunx @tobilu/qmd ...
+
+# Use a non-default config file when needed
+qmd --config /path/to/qmd.yml status
+
+# Force the original local-only backend for one command
+qmd --llm-mode local status
 
 # Create collections for your notes, docs, and meeting transcripts
 qmd collection add ~/notes --name notes
@@ -189,8 +215,11 @@ const store2 = await createStore({
   configPath: './qmd.yml',
 })
 
-// 3. DB-only — reopen a previously configured store
-const store3 = await createStore({ dbPath: './index.sqlite' })
+// 3. DB-only + explicit local override
+const store3 = await createStore({
+  dbPath: './index.sqlite',
+  llm: { mode: 'local' },
+})
 ```
 
 #### Search

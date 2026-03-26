@@ -1,7 +1,7 @@
 /**
  * Collections configuration management
  *
- * This module manages the YAML-based collection configuration at ~/.config/qmd/index.yml.
+ * This module manages the YAML-based collection configuration at ~/.qmd.yml by default.
  * Collections define which directories to index and their associated contexts.
  */
 
@@ -33,11 +33,44 @@ export interface Collection {
   includeByDefault?: boolean; // Include in queries by default (default: true)
 }
 
+export type LLMMode = "external" | "local";
+
+export interface ExternalLLMModelsConfig {
+  embed?: string;
+  expand?: string;
+  rerank?: string;
+}
+
+export interface ExternalLLMConfig {
+  baseURL?: string;
+  apiKey?: string;
+  models?: ExternalLLMModelsConfig;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+}
+
+export interface LocalLLMConfig {
+  embedModel?: string;
+  generateModel?: string;
+  rerankModel?: string;
+  modelCacheDir?: string;
+  expandContextSize?: number;
+  inactivityTimeoutMs?: number;
+  disposeModelsOnInactivity?: boolean;
+}
+
+export interface LLMConfig {
+  mode?: LLMMode;
+  external?: ExternalLLMConfig;
+  local?: LocalLLMConfig;
+}
+
 /**
  * The complete configuration file structure
  */
 export interface CollectionConfig {
   global_context?: string;                    // Context applied to all collections
+  llm?: LLMConfig;                            // LLM provider selection and settings
   collections: Record<string, Collection>;    // Collection name -> config
 }
 
@@ -111,8 +144,20 @@ function getConfigDir(): string {
   return join(homedir(), ".config", "qmd");
 }
 
+export function getDefaultConfigFilePath(): string {
+  if (process.env.QMD_CONFIG_DIR) {
+    return join(getConfigDir(), `${currentIndexName}.yml`);
+  }
+
+  if (currentIndexName === "index") {
+    return join(homedir(), ".qmd.yml");
+  }
+
+  return join(homedir(), `.qmd-${currentIndexName}.yml`);
+}
+
 function getConfigFilePath(): string {
-  return join(getConfigDir(), `${currentIndexName}.yml`);
+  return getDefaultConfigFilePath();
 }
 
 /**
@@ -132,7 +177,7 @@ function ensureConfigDir(): void {
 /**
  * Load configuration from the configured source.
  * - Inline config: returns the in-memory object directly
- * - File-based: reads from YAML file (default ~/.config/qmd/index.yml)
+ * - File-based: reads from YAML file (default ~/.qmd.yml)
  * Returns empty config if file doesn't exist
  */
 export function loadConfig(): CollectionConfig {
@@ -165,7 +210,7 @@ export function loadConfig(): CollectionConfig {
 /**
  * Save configuration to the configured source.
  * - Inline config: updates the in-memory object (no file I/O)
- * - File-based: writes to YAML file (default ~/.config/qmd/index.yml)
+ * - File-based: writes to YAML file (default ~/.qmd.yml)
  */
 export function saveConfig(config: CollectionConfig): void {
   // SDK inline config mode: update in place, no file I/O

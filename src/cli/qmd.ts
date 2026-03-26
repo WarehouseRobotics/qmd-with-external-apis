@@ -64,6 +64,7 @@ import {
   type ExpandedQuery,
   type HybridQueryExplain,
   DEFAULT_EMBED_MODEL,
+  DEFAULT_QUERY_MODEL,
   DEFAULT_EMBED_MAX_BATCH_BYTES,
   DEFAULT_EMBED_MAX_DOCS_PER_BATCH,
   DEFAULT_RERANK_MODEL,
@@ -76,7 +77,20 @@ import {
   syncConfigToDb,
   type ReindexResult,
 } from "../store.js";
-import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, withLLMSession, pullModels, DEFAULT_EMBED_MODEL_URI, DEFAULT_GENERATE_MODEL_URI, DEFAULT_RERANK_MODEL_URI, DEFAULT_MODEL_CACHE_DIR } from "../llm.js";
+import {
+  disposeDefaultLlamaCpp,
+  getDefaultLlamaCpp,
+  withLLMSession,
+  pullModels,
+  DEFAULT_EMBED_MODEL_URI,
+  DEFAULT_GENERATE_MODEL_URI,
+  DEFAULT_RERANK_MODEL_URI,
+  DEFAULT_MODEL_CACHE_DIR,
+  createLLM,
+  resolveLLMConfig,
+  OpenAICompatibleLLM,
+  type ResolvedLLMConfig,
+} from "../llm.js";
 import {
   formatSearchResults,
   formatDocuments,
@@ -95,7 +109,10 @@ import {
   setGlobalContext,
   listAllContexts,
   setConfigIndexName,
+  getDefaultConfigFilePath,
   loadConfig,
+  setConfigSource,
+  type LLMConfig,
 } from "../collections.js";
 import { getEmbeddedQmdSkillContent, getEmbeddedQmdSkillFiles } from "../embedded-skills.js";
 
@@ -109,10 +126,36 @@ enableProductionMode();
 
 let store: ReturnType<typeof createStore> | null = null;
 let storeDbPathOverride: string | undefined;
+let configPathOverride: string | undefined;
+let llmModeOverride: "external" | "local" | undefined;
+let resolvedCliLlmConfig: ResolvedLLMConfig | null = null;
+
+function getResolvedCliLlmConfig(): ResolvedLLMConfig {
+  if (!resolvedCliLlmConfig) {
+    const config = loadConfig();
+    const llmConfig: LLMConfig = {
+      ...(config.llm ?? {}),
+      ...(llmModeOverride ? { mode: llmModeOverride } : {}),
+    };
+    resolvedCliLlmConfig = resolveLLMConfig(llmConfig);
+  }
+  return resolvedCliLlmConfig;
+}
 
 function getStore(): ReturnType<typeof createStore> {
   if (!store) {
-    store = createStore(storeDbPathOverride);
+    const llmConfig = getResolvedCliLlmConfig();
+    store = createStore(storeDbPathOverride, createLLM(llmConfig), {
+      embed: llmConfig.mode === "external"
+        ? llmConfig.external.models.embed
+        : llmConfig.local.embedModel || DEFAULT_EMBED_MODEL,
+      expand: llmConfig.mode === "external"
+        ? llmConfig.external.models.expand
+        : llmConfig.local.generateModel || DEFAULT_QUERY_MODEL,
+      rerank: llmConfig.mode === "external"
+        ? llmConfig.external.models.rerank
+        : llmConfig.local.rerankModel || DEFAULT_RERANK_MODEL,
+    });
     // Sync YAML config into SQLite store_collections so store.ts reads from DB
     try {
       const config = loadConfig();
@@ -143,6 +186,7 @@ function resyncConfig(): void {
 
 function closeDb(): void {
   if (store) {
+    void store.llm?.dispose();
     store.close();
     store = null;
   }
@@ -165,6 +209,7 @@ function setIndexName(name: string | null): void {
   storeDbPathOverride = normalizedName ? getDefaultDbPath(normalizedName) : undefined;
   // Reset open handle so next use opens the new index
   closeDb();
+  resolvedCliLlmConfig = null;
 }
 
 function ensureVecTable(_db: Database, dimensions: number): void {
@@ -413,45 +458,60 @@ async function showStatus(): Promise<void> {
     console.log(`\n${c.dim}No collections. Run 'qmd collection add .' to index markdown files.${c.reset}`);
   }
 
-  // Models
+  // Models / backend
   {
-    // hf:org/repo/file.gguf → https://huggingface.co/org/repo
+    const llmConfig = getResolvedCliLlmConfig();
+    // hf:org/repo/file.gguf -> https://huggingface.co/org/repo
     const hfLink = (uri: string) => {
       const match = uri.match(/^hf:([^/]+\/[^/]+)\//);
       return match ? `https://huggingface.co/${match[1]}` : uri;
     };
-    console.log(`\n${c.bold}Models${c.reset}`);
-    console.log(`  Embedding:   ${hfLink(DEFAULT_EMBED_MODEL_URI)}`);
-    console.log(`  Reranking:   ${hfLink(DEFAULT_RERANK_MODEL_URI)}`);
-    console.log(`  Generation:  ${hfLink(DEFAULT_GENERATE_MODEL_URI)}`);
+    console.log(`\n${c.bold}LLM${c.reset}`);
+    console.log(`  Mode:        ${llmConfig.mode}`);
+    if (llmConfig.mode === "external") {
+      console.log(`  Base URL:    ${llmConfig.external.baseURL}`);
+      console.log(`  Embedding:   ${llmConfig.external.models.embed}`);
+      console.log(`  Reranking:   ${llmConfig.external.models.rerank}`);
+      console.log(`  Expansion:   ${llmConfig.external.models.expand}`);
+    } else {
+      console.log(`  Embedding:   ${hfLink(llmConfig.local.embedModel || DEFAULT_EMBED_MODEL_URI)}`);
+      console.log(`  Reranking:   ${hfLink(llmConfig.local.rerankModel || DEFAULT_RERANK_MODEL_URI)}`);
+      console.log(`  Generation:  ${hfLink(llmConfig.local.generateModel || DEFAULT_GENERATE_MODEL_URI)}`);
+    }
   }
 
   // Device / GPU info
   try {
-    const llm = getDefaultLlamaCpp();
-    const device = await llm.getDeviceInfo();
-    console.log(`\n${c.bold}Device${c.reset}`);
-    if (device.gpu) {
-      console.log(`  GPU:      ${c.green}${device.gpu}${c.reset} (offloading: ${device.gpuOffloading ? 'yes' : 'no'})`);
-      if (device.gpuDevices.length > 0) {
-        // Deduplicate and count GPUs
-        const counts = new Map<string, number>();
-        for (const name of device.gpuDevices) {
-          counts.set(name, (counts.get(name) || 0) + 1);
-        }
-        const deviceStr = Array.from(counts.entries())
-          .map(([name, count]) => count > 1 ? `${count}× ${name}` : name)
-          .join(', ');
-        console.log(`  Devices:  ${deviceStr}`);
-      }
-      if (device.vram) {
-        console.log(`  VRAM:     ${formatBytes(device.vram.free)} free / ${formatBytes(device.vram.total)} total`);
-      }
+    const llm = getStore().llm;
+    if (llm instanceof OpenAICompatibleLLM) {
+      console.log(`\n${c.bold}Device${c.reset}`);
+      console.log(`  Provider: external OpenAI-compatible API`);
+      console.log(`  ${c.dim}Tip: use --llm-mode local to inspect local GPU/model details.${c.reset}`);
     } else {
-      console.log(`  GPU:      ${c.yellow}none${c.reset} (running on CPU — models will be slow)`);
-      console.log(`  ${c.dim}Tip: Install CUDA, Vulkan, or Metal support for GPU acceleration.${c.reset}`);
+      const localLlm = llm ?? getDefaultLlamaCpp();
+      const device = await (localLlm as any).getDeviceInfo();
+      console.log(`\n${c.bold}Device${c.reset}`);
+      if (device.gpu) {
+        console.log(`  GPU:      ${c.green}${device.gpu}${c.reset} (offloading: ${device.gpuOffloading ? 'yes' : 'no'})`);
+        if (device.gpuDevices.length > 0) {
+          const counts = new Map<string, number>();
+          for (const name of device.gpuDevices) {
+            counts.set(name, (counts.get(name) || 0) + 1);
+          }
+          const deviceStr = Array.from(counts.entries())
+            .map(([name, count]) => count > 1 ? `${count}× ${name}` : name)
+            .join(', ');
+          console.log(`  Devices:  ${deviceStr}`);
+        }
+        if (device.vram) {
+          console.log(`  VRAM:     ${formatBytes(device.vram.free)} free / ${formatBytes(device.vram.total)} total`);
+        }
+      } else {
+        console.log(`  GPU:      ${c.yellow}none${c.reset} (running on CPU — models will be slow)`);
+        console.log(`  ${c.dim}Tip: Install CUDA, Vulkan, or Metal support for GPU acceleration.${c.reset}`);
+      }
+      console.log(`  CPU:      ${device.cpuCores} math cores`);
     }
-    console.log(`  CPU:      ${device.cpuCores} math cores`);
   } catch {
     // Don't fail status if LLM init fails
   }
@@ -1474,7 +1534,7 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
 
   // Collection name must be provided (from YAML)
   if (!collectionName) {
-    throw new Error("Collection name is required. Collections must be defined in ~/.config/qmd/index.yml");
+    throw new Error(`Collection name is required. Collections must be defined in ${configPathOverride ?? getDefaultConfigFilePath()}`);
   }
 
   console.log(`Collection: ${resolvedPwd} (${globPattern})`);
@@ -2333,6 +2393,9 @@ function parseCLI() {
       index: {
         type: "string",
       },
+      config: {
+        type: "string",
+      },
       context: {
         type: "string",
       },
@@ -2372,6 +2435,7 @@ function parseCLI() {
       "candidate-limit": { type: "string", short: "C" },
       "no-rerank": { type: "boolean", default: false },
       intent: { type: "string" },
+      "llm-mode": { type: "string" },
       // MCP HTTP transport options
       http: { type: "boolean" },
       daemon: { type: "boolean" },
@@ -2386,6 +2450,21 @@ function parseCLI() {
   if (indexName) {
     setIndexName(indexName);
     setConfigIndexName(indexName);
+  }
+
+  configPathOverride = values.config as string | undefined;
+  if (configPathOverride) {
+    setConfigSource({ configPath: configPathOverride });
+  } else {
+    setConfigSource(undefined);
+  }
+  resolvedCliLlmConfig = null;
+
+  const llmMode = values["llm-mode"] as string | undefined;
+  if (llmMode === "external" || llmMode === "local") {
+    llmModeOverride = llmMode;
+  } else {
+    llmModeOverride = undefined;
   }
 
   // Determine output format
@@ -2619,9 +2698,12 @@ function showHelp(): void {
   console.log("  - Use `qmd skill install --global` for ~/.agents/skills/qmd.");
   console.log("  - `qmd --skill` is kept as an alias for `qmd skill show`.");
   console.log("  - Advanced: `qmd mcp --http ...` and `qmd mcp --http --daemon` are optional for custom transports.");
+  console.log("  - LLM operations use the external OpenAI-compatible config in ~/.qmd.yml by default.");
   console.log("");
   console.log("Global options:");
   console.log("  --index <name>             - Use a named index (default: index)");
+  console.log(`  --config <path>            - Use a specific config file (default: ${getDefaultConfigFilePath()})`);
+  console.log("  --llm-mode <mode>          - Force 'external' or 'local' for this command");
   console.log("");
   console.log("Search options:");
   console.log("  -n <num>                   - Max results (default 5, or 20 for --files/--json)");
@@ -2957,7 +3039,11 @@ if (isMain) {
       try {
         const maxDocsPerBatch = parseEmbedBatchOption("maxDocsPerBatch", cli.values["max-docs-per-batch"]);
         const maxBatchMb = parseEmbedBatchOption("maxBatchBytes", cli.values["max-batch-mb"]);
-        await vectorIndex(DEFAULT_EMBED_MODEL, !!cli.values.force, {
+        const llmConfig = getResolvedCliLlmConfig();
+        const embedModel = llmConfig.mode === "external"
+          ? llmConfig.external.models.embed
+          : llmConfig.local.embedModel || DEFAULT_EMBED_MODEL;
+        await vectorIndex(embedModel, !!cli.values.force, {
           maxDocsPerBatch,
           maxBatchBytes: maxBatchMb === undefined ? undefined : maxBatchMb * 1024 * 1024,
         });
@@ -3087,7 +3173,10 @@ if (isMain) {
         process.removeAllListeners("SIGINT");
         const { startMcpHttpServer } = await import("../mcp/server.js");
         try {
-          await startMcpHttpServer(port);
+          await startMcpHttpServer(port, {
+            configPath: configPathOverride ?? getDefaultConfigFilePath(),
+            llm: llmModeOverride ? { mode: llmModeOverride } : undefined,
+          });
         } catch (e: any) {
           if (e?.code === "EADDRINUSE") {
             console.error(`Port ${port} already in use. Try a different port with --port.`);
@@ -3098,7 +3187,10 @@ if (isMain) {
       } else {
         // Default: stdio transport
         const { startMcpServer } = await import("../mcp/server.js");
-        await startMcpServer();
+        await startMcpServer({
+          configPath: configPathOverride ?? getDefaultConfigFilePath(),
+          llm: llmModeOverride ? { mode: llmModeOverride } : undefined,
+        });
       }
       break;
     }

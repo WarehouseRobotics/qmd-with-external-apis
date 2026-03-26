@@ -17,6 +17,7 @@ import {
 import { homedir } from "os";
 import { join } from "path";
 import { existsSync, mkdirSync, statSync, unlinkSync, readdirSync, readFileSync, writeFileSync } from "fs";
+import type { LLMConfig, ExternalLLMConfig, LocalLLMConfig } from "./collections.js";
 
 // =============================================================================
 // Embedding Formatting Functions
@@ -156,7 +157,7 @@ export type LLMSessionOptions = {
 export interface ILLMSession {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
   embedBatch(texts: string[]): Promise<(EmbeddingResult | null)[]>;
-  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string; includeLexical?: boolean; intent?: string }): Promise<Queryable[]>;
   rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult>;
   /** Whether this session is still valid (not released or aborted) */
   readonly isValid: boolean;
@@ -197,6 +198,10 @@ const DEFAULT_EMBED_MODEL = process.env.QMD_EMBED_MODEL ?? "hf:ggml-org/embeddin
 const DEFAULT_RERANK_MODEL = "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf";
 // const DEFAULT_GENERATE_MODEL = "hf:ggml-org/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf";
 const DEFAULT_GENERATE_MODEL = "hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf";
+export const DEFAULT_EXTERNAL_BASE_URL = process.env.QMD_OPENAI_BASE_URL ?? "http://192.168.0.25:1234/v1";
+export const DEFAULT_EXTERNAL_EMBED_MODEL = process.env.QMD_EXTERNAL_EMBED_MODEL ?? "embeddinggemma";
+export const DEFAULT_EXTERNAL_EXPAND_MODEL = process.env.QMD_EXTERNAL_EXPAND_MODEL ?? "Qwen/Qwen3-1.7B";
+export const DEFAULT_EXTERNAL_RERANK_MODEL = process.env.QMD_EXTERNAL_RERANK_MODEL ?? "ExpedientFalcon/qwen3-reranker:0.6b-q8_0";
 
 // Alternative generation models for query expansion:
 // LiquidAI LFM2 - hybrid architecture optimized for edge/on-device inference
@@ -318,6 +323,11 @@ export interface LLM {
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
 
   /**
+   * Batch embedding helper
+   */
+  embedBatch(texts: string[]): Promise<(EmbeddingResult | null)[]>;
+
+  /**
    * Generate text completion
    */
   generate(prompt: string, options?: GenerateOptions): Promise<GenerateResult | null>;
@@ -331,7 +341,7 @@ export interface LLM {
    * Expand a search query into multiple variations for different backends.
    * Returns a list of Queryable objects.
    */
-  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean, intent?: string }): Promise<Queryable[]>;
 
   /**
    * Rerank documents by relevance to a query
@@ -343,6 +353,278 @@ export interface LLM {
    * Dispose of resources
    */
   dispose(): Promise<void>;
+}
+
+export type ResolvedExternalLLMConfig = {
+  baseURL: string;
+  apiKey?: string;
+  models: {
+    embed: string;
+    expand: string;
+    rerank: string;
+  };
+  timeoutMs: number;
+  headers: Record<string, string>;
+};
+
+export type ResolvedLLMConfig = {
+  mode: "external" | "local";
+  external: ResolvedExternalLLMConfig;
+  local: LocalLLMConfig;
+};
+
+function stripMarkdownCodeFence(text: string): string {
+  const trimmed = text.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced?.[1] ?? trimmed;
+}
+
+function normalizeBaseURL(baseURL?: string): string {
+  const resolved = (baseURL || DEFAULT_EXTERNAL_BASE_URL).trim().replace(/\/+$/, "");
+  return resolved.endsWith("/v1") ? resolved : `${resolved}/v1`;
+}
+
+export function resolveLLMConfig(config?: LLMConfig): ResolvedLLMConfig {
+  const external = config?.external;
+  return {
+    mode: config?.mode ?? "external",
+    external: {
+      baseURL: normalizeBaseURL(external?.baseURL),
+      apiKey: external?.apiKey,
+      models: {
+        embed: external?.models?.embed || DEFAULT_EXTERNAL_EMBED_MODEL,
+        expand: external?.models?.expand || DEFAULT_EXTERNAL_EXPAND_MODEL,
+        rerank: external?.models?.rerank || DEFAULT_EXTERNAL_RERANK_MODEL,
+      },
+      timeoutMs: external?.timeoutMs ?? 60_000,
+      headers: { ...(external?.headers ?? {}) },
+    },
+    local: { ...(config?.local ?? {}) },
+  };
+}
+
+type ChatMessage = {
+  role: "system" | "user" | "assistant";
+  content: string;
+};
+
+type OpenAICompatibleLLMConfig = {
+  baseURL: string;
+  apiKey?: string;
+  models: {
+    embed: string;
+    expand: string;
+    rerank: string;
+  };
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+};
+
+export class OpenAICompatibleLLM implements LLM {
+  readonly baseURL: string;
+  readonly apiKey?: string;
+  readonly models: OpenAICompatibleLLMConfig["models"];
+  readonly timeoutMs: number;
+  readonly headers: Record<string, string>;
+
+  constructor(config: OpenAICompatibleLLMConfig) {
+    this.baseURL = normalizeBaseURL(config.baseURL);
+    this.apiKey = config.apiKey?.trim() || undefined;
+    this.models = config.models;
+    this.timeoutMs = config.timeoutMs ?? 60_000;
+    this.headers = { ...(config.headers ?? {}) };
+  }
+
+  private async request(path: string, body: unknown): Promise<any> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        ...this.headers,
+      };
+      if (this.apiKey) {
+        headers.authorization = `Bearer ${this.apiKey}`;
+      }
+      const response = await fetch(`${this.baseURL}${path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        throw new Error(`OpenAI-compatible request failed (${response.status}): ${text || response.statusText}`);
+      }
+      return await response.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async chatCompletion(messages: ChatMessage[], model: string, options: { temperature?: number; maxTokens?: number } = {}): Promise<string> {
+    const payload: Record<string, unknown> = {
+      model,
+      messages,
+      temperature: options.temperature ?? 0,
+    };
+    if (options.maxTokens !== undefined) {
+      payload.max_tokens = options.maxTokens;
+    }
+    const result = await this.request("/chat/completions", payload);
+    return result?.choices?.[0]?.message?.content ?? "";
+  }
+
+  async embed(text: string, options: EmbedOptions = {}): Promise<EmbeddingResult | null> {
+    const model = options.model || this.models.embed;
+    const result = await this.request("/embeddings", {
+      model,
+      input: text,
+      encoding_format: "float",
+    });
+    const embedding = result?.data?.[0]?.embedding;
+    if (!Array.isArray(embedding)) return null;
+    return { embedding, model: result?.model || model };
+  }
+
+  async embedBatch(texts: string[]): Promise<(EmbeddingResult | null)[]> {
+    if (texts.length === 0) return [];
+    const model = this.models.embed;
+    const result = await this.request("/embeddings", {
+      model,
+      input: texts,
+      encoding_format: "float",
+    });
+    const items = Array.isArray(result?.data) ? result.data : [];
+    const byIndex = new Map<number, EmbeddingResult>();
+    for (const item of items) {
+      if (typeof item?.index === "number" && Array.isArray(item?.embedding)) {
+        byIndex.set(item.index, {
+          embedding: item.embedding,
+          model: result?.model || model,
+        });
+      }
+    }
+    return texts.map((_, index) => byIndex.get(index) ?? null);
+  }
+
+  async generate(prompt: string, options: GenerateOptions = {}): Promise<GenerateResult | null> {
+    const model = options.model || this.models.expand;
+    const text = await this.chatCompletion([{ role: "user", content: prompt }], model, {
+      temperature: options.temperature ?? 0.2,
+      maxTokens: options.maxTokens,
+    });
+    return { text, model, done: true };
+  }
+
+  async modelExists(model: string): Promise<ModelInfo> {
+    try {
+      const headers: Record<string, string> = { ...this.headers };
+      if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+      const response = await fetch(`${this.baseURL}/models`, { headers });
+      if (!response.ok) {
+        return { name: model, exists: true };
+      }
+      const result = await response.json() as { data?: Array<{ id?: string }> };
+      const found = Array.isArray(result.data) && result.data.some((item) => item?.id === model);
+      return { name: model, exists: found };
+    } catch {
+      return { name: model, exists: true };
+    }
+  }
+
+  async expandQuery(query: string, options: { context?: string; includeLexical?: boolean; intent?: string } = {}): Promise<Queryable[]> {
+    const includeLexical = options.includeLexical ?? true;
+    const model = this.models.expand;
+    const system = [
+      "Expand the user search into QMD typed query lines.",
+      "Return only lines in the form 'lex: ...', 'vec: ...', or 'hyde: ...'.",
+      "Do not add bullets, numbering, commentary, or markdown fences.",
+      "Preserve the user's intent and terminology.",
+    ].join(" ");
+    const userParts = [`Query: ${query}`];
+    if (options.intent) userParts.push(`Intent: ${options.intent}`);
+    if (options.context) userParts.push(`Context: ${options.context}`);
+    const text = await this.chatCompletion([
+      { role: "system", content: system },
+      { role: "user", content: userParts.join("\n") },
+    ], model, { temperature: 0.2, maxTokens: 400 });
+
+    const lines = text.trim().split("\n");
+    const parsed = lines.map((line): Queryable | null => {
+      const match = line.trim().match(/^(lex|vec|hyde)\s*:\s*(.+)$/i);
+      if (!match) return null;
+      return { type: match[1]!.toLowerCase() as QueryType, text: match[2]!.trim() };
+    }).filter((item): item is Queryable => item !== null);
+
+    const filtered = includeLexical ? parsed : parsed.filter(item => item.type !== "lex");
+    if (filtered.length > 0) return filtered;
+
+    const fallback: Queryable[] = [
+      { type: "hyde", text: `Information about ${query}` },
+      { type: "lex", text: query },
+      { type: "vec", text: query },
+    ];
+    return includeLexical ? fallback : fallback.filter(item => item.type !== "lex");
+  }
+
+  async rerank(query: string, documents: RerankDocument[], options: RerankOptions = {}): Promise<RerankResult> {
+    const model = options.model || this.models.rerank;
+    if (documents.length === 0) {
+      return { results: [], model };
+    }
+
+    const prompt = [
+      "Score each document for relevance to the query.",
+      "Return strict JSON as an array of objects with keys index and score.",
+      "Use scores between 0 and 1.",
+      `Query: ${query}`,
+      "",
+      ...documents.map((doc, index) => `Document ${index}:\n${doc.text}`),
+    ].join("\n");
+
+    const text = await this.chatCompletion([
+      { role: "system", content: "You are a reranker. Return only valid JSON." },
+      { role: "user", content: prompt },
+    ], model, { temperature: 0, maxTokens: 800 });
+
+    let parsed: Array<{ index: number; score: number }> = [];
+    try {
+      parsed = JSON.parse(stripMarkdownCodeFence(text));
+    } catch {
+      parsed = documents.map((_, index) => ({ index, score: Math.max(0, 1 - index * 0.01) }));
+    }
+
+    const results = parsed
+      .filter(item => Number.isInteger(item.index) && typeof item.score === "number")
+      .map(item => ({
+        file: documents[item.index]?.file ?? "",
+        score: Math.max(0, Math.min(1, item.score)),
+        index: item.index,
+      }))
+      .filter(item => item.file)
+      .sort((a, b) => b.score - a.score);
+
+    return { results, model };
+  }
+
+  async dispose(): Promise<void> {
+    // Stateless HTTP backend.
+  }
+}
+
+export function createLLM(config?: LLMConfig | ResolvedLLMConfig): LLM {
+  const resolved = resolveLLMConfig(config);
+  if (resolved.mode === "local") {
+    return new LlamaCpp(resolved.local);
+  }
+  return new OpenAICompatibleLLM({
+    baseURL: resolved.external.baseURL,
+    apiKey: resolved.external.apiKey,
+    models: resolved.external.models,
+    timeoutMs: resolved.external.timeoutMs,
+    headers: resolved.external.headers,
+  });
 }
 
 // =============================================================================
@@ -1274,11 +1556,11 @@ export class LlamaCpp implements LLM {
  * Coordinates with LlamaCpp idle timeout to prevent disposal during active sessions.
  */
 class LLMSessionManager {
-  private llm: LlamaCpp;
+  private llm: LLM;
   private _activeSessionCount = 0;
   private _inFlightOperations = 0;
 
-  constructor(llm: LlamaCpp) {
+  constructor(llm: LLM) {
     this.llm = llm;
   }
 
@@ -1314,7 +1596,7 @@ class LLMSessionManager {
     this._inFlightOperations = Math.max(0, this._inFlightOperations - 1);
   }
 
-  getLlamaCpp(): LlamaCpp {
+  getLLM(): LLM {
     return this.llm;
   }
 }
@@ -1331,7 +1613,7 @@ export class SessionReleasedError extends Error {
 
 /**
  * Scoped LLM session with automatic lifecycle management.
- * Wraps LlamaCpp methods with operation tracking and abort handling.
+ * Wraps shared LLM methods with operation tracking and abort handling.
  */
 class LLMSession implements ILLMSession {
   private manager: LLMSessionManager;
@@ -1417,18 +1699,18 @@ class LLMSession implements ILLMSession {
   }
 
   async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
-    return this.withOperation(() => this.manager.getLlamaCpp().embed(text, options));
+    return this.withOperation(() => this.manager.getLLM().embed(text, options));
   }
 
   async embedBatch(texts: string[]): Promise<(EmbeddingResult | null)[]> {
-    return this.withOperation(() => this.manager.getLlamaCpp().embedBatch(texts));
+    return this.withOperation(() => this.manager.getLLM().embedBatch(texts));
   }
 
   async expandQuery(
     query: string,
-    options?: { context?: string; includeLexical?: boolean }
+    options?: { context?: string; includeLexical?: boolean; intent?: string }
   ): Promise<Queryable[]> {
-    return this.withOperation(() => this.manager.getLlamaCpp().expandQuery(query, options));
+    return this.withOperation(() => this.manager.getLLM().expandQuery(query, options));
   }
 
   async rerank(
@@ -1436,11 +1718,11 @@ class LLMSession implements ILLMSession {
     documents: RerankDocument[],
     options?: RerankOptions
   ): Promise<RerankResult> {
-    return this.withOperation(() => this.manager.getLlamaCpp().rerank(query, documents, options));
+    return this.withOperation(() => this.manager.getLLM().rerank(query, documents, options));
   }
 }
 
-// Session manager for the default LlamaCpp instance
+// Session manager for the default local LLM instance
 let defaultSessionManager: LLMSessionManager | null = null;
 
 /**
@@ -1448,7 +1730,7 @@ let defaultSessionManager: LLMSessionManager | null = null;
  */
 function getSessionManager(): LLMSessionManager {
   const llm = getDefaultLlamaCpp();
-  if (!defaultSessionManager || defaultSessionManager.getLlamaCpp() !== llm) {
+  if (!defaultSessionManager || defaultSessionManager.getLLM() !== llm) {
     defaultSessionManager = new LLMSessionManager(llm);
   }
   return defaultSessionManager;
@@ -1483,11 +1765,11 @@ export async function withLLMSession<T>(
 }
 
 /**
- * Execute a function with a scoped LLM session using a specific LlamaCpp instance.
+ * Execute a function with a scoped LLM session using a specific LLM instance.
  * Unlike withLLMSession, this does not use the global singleton.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {

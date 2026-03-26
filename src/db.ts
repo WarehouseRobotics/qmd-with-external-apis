@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+
 /**
  * db.ts - Cross-runtime SQLite compatibility layer
  *
@@ -16,6 +18,17 @@ export const isBun = typeof globalThis.Bun !== "undefined";
 let _Database: any;
 let _sqliteVecLoad: ((db: any) => void) | null;
 
+function getHomebrewSqlitePaths(): string[] {
+  const brewPrefix = process.env.BREW_PREFIX?.trim();
+  if (brewPrefix) {
+    return [`${brewPrefix}/opt/sqlite/lib/libsqlite3.dylib`];
+  }
+
+  return process.arch === "arm64"
+    ? ["/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib"]
+    : ["/usr/local/opt/sqlite/lib/libsqlite3.dylib"];
+}
+
 if (isBun) {
   // Dynamic string prevents tsc from resolving bun:sqlite on Node.js builds
   const bunSqlite = "bun:" + "sqlite";
@@ -23,11 +36,8 @@ if (isBun) {
 
   // See: https://bun.com/docs/runtime/sqlite#setcustomsqlite
   if (process.platform === "darwin") {
-    const homebrewPaths = [
-      "/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib",  // Apple Silicon
-      "/usr/local/opt/sqlite/lib/libsqlite3.dylib",     // Intel
-    ];
-    for (const p of homebrewPaths) {
+    for (const p of getHomebrewSqlitePaths()) {
+      if (!existsSync(p)) continue;
       try {
         BunDatabase.setCustomSQLite(p);
         break;
@@ -87,7 +97,9 @@ export interface Statement {
 export function loadSqliteVec(db: Database): void {
   if (!_sqliteVecLoad) {
     const hint = isBun && process.platform === "darwin"
-      ? "On macOS with Bun, install Homebrew SQLite: brew install sqlite\n" +
+      ? "On macOS with Bun, sqlite-vec needs a SQLite build with extension loading support.\n" +
+        `Expected Homebrew SQLite at: ${getHomebrewSqlitePaths()[0]}\n` +
+        "Install it with: brew install sqlite\n" +
         "Or install qmd with npm instead: npm install -g @tobilu/qmd"
       : "Ensure the sqlite-vec native module is installed correctly.";
     throw new Error(`sqlite-vec extension is unavailable. ${hint}`);

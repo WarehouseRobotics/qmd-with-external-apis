@@ -4,6 +4,11 @@
 
 ### Fixes
 
+- Avoid loading Intel Homebrew SQLite from Bun on Apple Silicon, so
+  non-vector commands like `qmd status` still run when only an x86_64
+  `/usr/local` SQLite is installed.
+- Honor `BREW_PREFIX` when locating Homebrew SQLite for Bun on macOS, and
+  show a more direct sqlite-vec setup hint when vector support is unavailable.
 - Sync stale `bun.lock` (`better-sqlite3` 11.x → 12.x). CI and release
   script now use `--frozen-lockfile` to prevent recurrence. #386
   (thanks @Mic92)

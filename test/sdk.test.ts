@@ -13,8 +13,10 @@ import { existsSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import YAML from "yaml";
 import {
   createStore,
+  getDefaultConfigFilePath,
   type QMDStore,
   type CollectionConfig,
+  type LLMConfig,
   type StoreOptions,
   type UpdateProgress,
   type SearchOptions,
@@ -66,6 +68,10 @@ function freshDbPath(): string {
 // =============================================================================
 
 describe("createStore", () => {
+  test("exports ~/.qmd.yml as the default config path", () => {
+    expect(getDefaultConfigFilePath()).toContain(".qmd");
+  });
+
   test("creates store with inline config", async () => {
     const store = await createStore({
       dbPath: freshDbPath(),
@@ -79,6 +85,41 @@ describe("createStore", () => {
     expect(store).toBeDefined();
     expect(store.dbPath).toBeTruthy();
     expect(store.internal).toBeDefined();
+    await store.close();
+  });
+
+  test("accepts explicit external llm config", async () => {
+    const llm: LLMConfig = {
+      mode: "external",
+      external: {
+        baseURL: "http://127.0.0.1:1234/v1",
+        models: {
+          embed: "embed-model",
+          expand: "expand-model",
+          rerank: "rerank-model",
+        },
+      },
+    };
+
+    const store = await createStore({
+      dbPath: freshDbPath(),
+      config: { collections: {} },
+      llm,
+    });
+
+    expect(store.llmConfig.mode).toBe("external");
+    expect(store.llmConfig.external.models.embed).toBe("embed-model");
+    await store.close();
+  });
+
+  test("accepts explicit local llm mode", async () => {
+    const store = await createStore({
+      dbPath: freshDbPath(),
+      config: { collections: {} },
+      llm: { mode: "local" },
+    });
+
+    expect(store.llmConfig.mode).toBe("local");
     await store.close();
   });
 

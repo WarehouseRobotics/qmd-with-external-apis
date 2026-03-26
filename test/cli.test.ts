@@ -232,12 +232,28 @@ describe("CLI Help", () => {
     expect(stdout).toContain("qmd collection add");
     expect(stdout).toContain("qmd search");
     expect(stdout).toContain("qmd skill show/install");
+    expect(stdout).toContain("--config <path>");
+    expect(stdout).toContain("--llm-mode <mode>");
   });
 
   test("shows help with no arguments", async () => {
     const { stdout, exitCode } = await runQmd([]);
     expect(exitCode).toBe(1);
     expect(stdout).toContain("Usage:");
+  });
+
+  test("supports explicit --config override", async () => {
+    const env = await createIsolatedTestEnv("config-override");
+    const configPath = join(env.configDir, "custom.yml");
+    await writeFile(configPath, "collections: {}\nllm:\n  mode: external\n");
+
+    const { stdout, exitCode } = await runQmd(["--config", configPath, "--help"], {
+      dbPath: env.dbPath,
+      configDir: env.configDir,
+    });
+
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("--config <path>");
   });
 });
 
